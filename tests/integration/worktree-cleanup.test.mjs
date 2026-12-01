@@ -128,3 +128,67 @@ test("Esc closes the dialog; with nothing ticked Remove does nothing", async () 
   byId(v.render(), "cleanup").handlers.on_key_down({ key: "escape" }, { stop_propagation() {} });
   assert.deepEqual(host.closedOverlays, ["o1"]);
 });
+
+test("other worktrees come after the finished ones, unticked, to pick by hand; one with an agent at work can't be picked", async () => {
+  repo["/w/mine"] = {}; repo["/w/live"] = {};
+  const { v, cx } = await open([cand("done"), cand("mine", "active", { last: Date.now() - 3600_000 }), cand("live", "active", { live: true })]);
+  assert.deepEqual([...v.picked], ["done"]);
+  const all = text(byId(v.render(), "cleanup-list"));
+  assert.ok(all.indexOf("Look finished") < all.indexOf("Space done") && all.indexOf("Space done") < all.indexOf("Other worktrees")
+    && all.indexOf("Other worktrees") < all.indexOf("Space mine"), "two sections, in order");
+  assert.match(text(byId(v.render(), "clean-mine")), /active 1h ago/);
+  byId(v.render(), "clean-mine").handlers.on_click({}, cx);
+  byId(v.render(), "clean-live").handlers.on_click({}, cx);
+  assert.deepEqual([...v.picked].sort(), ["done", "mine"]);
+  assert.match(text(byId(v.render(), "clean-live")), /agent at work.*finish or close it first/s);
+});
+
+test("with none finished it says so, and lists the rest", async () => {
+  repo["/w/mine"] = {};
+  const { v } = await open([cand("mine", "active", { last: Date.now() - 3600_000 })]);
+  assert.match(text(byId(v.render(), "cleanup-list")), /None look finished.*Other worktrees.*Space mine/s);
+  assert.equal(v.picked.size, 0);
+});
+
+// Moving the folder aside works (macOS, Linux): git forgets it, rm runs in the background.
+function movable({ pruneLeaves = false } = {}) {
+  const base = host.exec, moved = new Set();
+  host.exec = async (cmd, args, opts = {}) => {
+    const a = args.join(" ");
+    if (cmd === "mv") { moved.add(args[0]); return { code: 0, stdout: "", stderr: "" }; }
+    if (cmd === "sh") return { code: 0, stdout: "", stderr: "" };
+    if (a === "worktree prune") return { code: 0, stdout: "", stderr: "" };
+    if (a === "worktree list --porcelain") {
+      const left = Object.keys(repo).filter((k) => pruneLeaves || !moved.has(k));
+      return { code: 0, stdout: ["worktree /r/main", ...left.map((k) => `worktree ${k}`)].join("\n"), stderr: "" };
+    }
+    return base(cmd, args, opts);
+  };
+}
+
+test("fast removal: each folder is moved aside at once, git forgets it, and rm deletes it in the background, all in parallel", async () => {
+  movable();
+  const { v, cx } = await open([cand("done"), cand("quiet", "quiet")]);
+  v.picked = new Set(["done", "quiet"]);
+  byId(v.render(), "remove").handlers.on_click({}, cx);
+  await cx.settle();
+  const mvs = host.execs.filter((e) => e[0] === "mv").map((e) => e[1]);
+  assert.equal(mvs.length, 2);
+  for (const [from, to] of mvs) assert.match(to, new RegExp(`^/w/\\.removing-${from.slice(3)}-\\d+$`), "beside it, so the move is a rename");
+  const rms = host.execs.filter((e) => e[0] === "sh").map((e) => e[1]);
+  assert.deepEqual(rms.map((r) => r.at(-1)), mvs.map(([, to]) => to));
+  assert.match(rms[0][1], /nohup rm -rf "\$1" .*&$/, "detached: the dialog doesn't wait");
+  assert.ok(!gitCalls().some(([, a]) => a.startsWith("worktree remove")), "no slow git worktree remove");
+  assert.ok(gitCalls().some(([cwd, a]) => cwd === "/r/main" && a === "worktree prune"));
+  assert.deepEqual(host.ran("space.close").map((c) => c.id), ["done", "quiet"]);
+  assert.match(text(v.render()), /Removed 2 of 2/);
+});
+
+test("if git still lists it after pruning, the dialog says so instead of claiming it's removed", async () => {
+  movable({ pruneLeaves: true });
+  const { v, cx } = await open([cand("done")]);
+  byId(v.render(), "remove").handlers.on_click({}, cx);
+  await cx.settle();
+  assert.match(text(byId(v.render(), "clean-done")), /git still lists it/);
+  assert.match(text(v.render()), /Removed 0 of 1/);
+});

@@ -209,26 +209,28 @@ export function activityBand(last, live, now) {
 }
 
 /**
- * Worktree spaces that look finished: their Linear issue is closed ("closed"),
- * or nothing happened in them for a while ("quiet"): 5 days for one with no
- * Linear issue, a week for one whose issue is still open. Never one with an
- * agent working or waiting on you, a main checkout, or one git hasn't placed yet.
+ * Every worktree space, for the cleanup dialog. First the ones that look
+ * finished: their Linear issue is closed ("closed"), or nothing happened in them
+ * for a while ("quiet"): 5 days for one with no Linear issue, a week for one
+ * whose issue is still open. Then the rest ("active"), to pick by hand: still in
+ * use (an agent working or waiting on you, `live`, or anything in the last 2
+ * days, even when its issue was closed; Linear closes stale issues on its own),
+ * or not quiet long enough. Never a main checkout, or one git hasn't placed yet.
  */
-export const QUIET_NO_ISSUE = 5 * DAY, QUIET_OPEN_ISSUE = 7 * DAY;
-export function cleanupCandidates(rows, activity, now) {
+export const QUIET_NO_ISSUE = 5 * DAY, QUIET_OPEN_ISSUE = 7 * DAY, IN_USE = 2 * DAY;
+export function worktreeList(rows, activity, now) {
   const out = [];
   for (const r of rows) {
     if (!r.w || !r.g?.linked) continue;
     const { live, last } = activity(r.w);
-    if (live) continue;
     const quietFor = r.issue ? QUIET_OPEN_ISSUE : QUIET_NO_ISSUE;
-    const reason = r.closed ? "closed" : !last || now - last >= quietFor ? "quiet" : null;
-    if (!reason) continue;
+    const reason = live || (last && now - last < IN_USE) ? "active"
+      : r.closed ? "closed" : !last || now - last >= quietFor ? "quiet" : "active";
     const i = r.issue;
-    out.push({ id: r.w.id, name: r.w.name, folder: r.folder, machine: r.w.machine ?? null, reason, last: last || null,
+    out.push({ id: r.w.id, name: r.w.name, folder: r.folder, machine: r.w.machine ?? null, reason, live: Boolean(live), last: last || null,
       issue: i ? { identifier: i.identifier, title: i.title, state: i.state } : null });
   }
-  return out;
+  return [...out.filter((c) => c.reason !== "active"), ...out.filter((c) => c.reason === "active")];
 }
 
 const famIndent = (fam) => (fam ? 12 + fam.depth * 16 : 0);
@@ -295,7 +297,8 @@ export default class Spaces extends View {
     this.famFolded = new Set(JSON.parse(localStorage.getItem("families.folded") ?? "[]"));
     this.sortBy = localStorage.getItem("spaces.sort") ?? "activity"; // or "manual": Herdr's order, dragged by hand
     this.left = JSON.parse(localStorage.getItem("spaces.left") ?? "{}"); // space -> when it was last left
-    this.cleanup = []; // worktree spaces that look finished (cleanupCandidates)
+    this.cleanup = []; // the worktrees that look finished
+    this.worktrees = []; // every worktree space, finished-looking first (worktreeList)
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
     cx.timer.every(30000, (cx) => cx.notify());
@@ -711,17 +714,18 @@ export default class Spaces extends View {
     list.sort((a, b) => band.get(a.w.id) - band.get(b.w.id)); // stable: within a band, the order they had
   }
 
-  // Opens the cleanup dialog for the worktrees that look finished.
+  // Opens the cleanup dialog: the worktrees that look finished (counted), then
+  // the rest, to pick by hand.
   cleanupButton(t) {
     const closed = this.cleanup.filter((c) => c.reason === "closed").length;
     const quiet = this.cleanup.length - closed;
     const why = [closed && `${closed} with a closed Linear issue`, quiet && `${quiet} not visited in days`].filter(Boolean).join(", ");
     return h_flex().id("cleanup").gap(3).px(5).h(18).rounded(5).items_center().text_size(10.5).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(`Worktrees that look finished: ${why}. Click to review and remove them`)
-      .on_click(() => openOverlay({ mod: "worktree-cleanup", kind: "dialog", width: 560, height: 480, props: { candidates: this.cleanup } }))
+      .tooltip(why ? `Worktrees that look finished: ${why}. Click to review and remove them` : "Remove worktrees: pick which")
+      .on_click(() => openOverlay({ mod: "worktree-cleanup", kind: "dialog", width: 560, height: 480, props: { candidates: this.worktrees } }))
       .child(svg("mods/workspace-chrome/archive.svg").size(11).flex_none())
-      .child(String(this.cleanup.length));
+      .when(this.cleanup.length > 0, (el) => el.child(String(this.cleanup.length)));
   }
 
   // A family's header: its top issue, its agents (working, waiting on you); folds.
@@ -758,7 +762,8 @@ export default class Spaces extends View {
     const by = collapsed ? new Map() : this.agentsBySpace();
     const now = Date.now();
     const ags = agents();
-    this.cleanup = cleanupCandidates(rows, (w) => this.activity(w, ags), now);
+    this.worktrees = worktreeList(rows, (w) => this.activity(w, ags), now);
+    this.cleanup = this.worktrees.filter((c) => c.reason !== "active");
     const order = [];
     const draw = (r) => {
       if (r.header) return collapsed ? [] : [this.familyHead(r, by, t)];
@@ -1009,7 +1014,7 @@ export default class Spaces extends View {
               cx.notify();
             })
             .child(this.sortBy === "manual" ? "Manual" : "Recent"))
-          .when(this.cleanup.length > 0, (el) => el.child(this.cleanupButton(t)))))
+          .when(this.worktrees.length > 0, (el) => el.child(this.cleanupButton(t)))))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")

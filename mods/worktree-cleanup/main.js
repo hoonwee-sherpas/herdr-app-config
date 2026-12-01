@@ -1,13 +1,19 @@
-// Clean up worktrees: a dialog listing worktree spaces that look finished
-// (their Linear issue is closed, or nothing happened in them for 5 days
-// without a Linear issue, a week with an open one),
-// opened from the Spaces list with props { candidates: [{ id, name, folder,
-// machine, reason: "closed" | "quiet", last, issue }] }.
+// Clean up worktrees: a dialog listing every worktree space, opened from the
+// Spaces list with props { candidates: [{ id, name, folder, machine,
+// reason: "closed" | "quiet" | "active", live, last, issue }] }. First the ones
+// that look finished (their Linear issue is closed, or nothing happened in them
+// for 5 days without a Linear issue, a week with an open one; never one used in
+// the last 2 days, whatever its issue says), then the rest ("active"), to pick
+// by hand. One with an agent working or waiting on you (`live`) can't be picked.
 //
 // Each is checked with git first: uncommitted changes, commits on no remote,
 // submodule commits on no remote. Only finished and safe ones start ticked.
 // Removing one does what Herdr's own "Remove worktree" does: closes the space
-// (its terminals and agents), then `git worktree remove`; the branch stays.
+// (its terminals and agents), then removes the worktree; the branch stays.
+// Deleting a big checkout's files takes a while (a node_modules is a few
+// hundred thousand files), so the folder is moved aside first, which is
+// instant, git forgets it (`git worktree prune`), and the files are deleted in
+// the background. Where moving it can't work (Windows), `git worktree remove`.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -81,36 +87,53 @@ export default class Cleanup extends View {
 
   close() { closeOverlay(props()?.overlay); }
 
-  // One at a time, each checked again first: anything new at risk since the
+  // All at once, each checked again first: anything new at risk since the
   // list was drawn leaves that one in place.
   remove(cx) {
     if (this.busy || !this.picked.size) return;
     this.busy = true;
     cx.notify();
     cx.spawn(async (cx) => {
-      for (const c of this.list.filter((c) => this.picked.has(c.id))) {
+      await Promise.all(this.list.filter((c) => this.picked.has(c.id)).map(async (c) => {
         this.result[c.id] = "removing";
         cx.notify();
-        const was = this.check[c.id];
-        const now = await inspect(c.folder, c.machine ?? undefined);
-        if (now.error) { this.result[c.id] = now.error; continue; }
-        const worse = (now.dirty && !was.dirty) || now.unpushed > was.unpushed || now.modsUnpushed.some((m) => !was.modsUnpushed.includes(m));
-        if (worse) { this.check[c.id] = now; this.result[c.id] = "Changed since this opened: left in place."; continue; }
-        run("space.close", { id: c.id, confirmed: true }); // terminals first: a shell in the folder keeps it busy on Windows
-        const force = now.dirty || now.mods > 0;
-        const r = await git(now.main, ["worktree", "remove", ...(force ? ["--force"] : []), now.top], c.machine ?? undefined, 600_000);
-        this.result[c.id] = r.ok ? "removed" : r.err || "git worktree remove failed.";
-        this.picked.delete(c.id);
+        try { this.result[c.id] = await this.removeOne(c); } catch (e) { this.result[c.id] = String(e?.message ?? e); }
+        if (this.result[c.id] === "removed") this.picked.delete(c.id);
         cx.notify();
-      }
+      }));
       this.busy = false;
       this.done = true;
       cx.notify();
     });
   }
 
+  // "removed", or why not.
+  async removeOne(c) {
+    const on = c.machine ?? undefined;
+    const was = this.check[c.id];
+    const now = await inspect(c.folder, on);
+    if (now.error) return now.error;
+    const worse = (now.dirty && !was.dirty) || now.unpushed > was.unpushed || now.modsUnpushed.some((m) => !was.modsUnpushed.includes(m));
+    if (worse) { this.check[c.id] = now; return "Changed since this opened: left in place."; }
+    run("space.close", { id: c.id, confirmed: true }); // terminals first: a shell in the folder keeps it busy on Windows
+    const cut = now.top.lastIndexOf("/");
+    const aside = `${now.top.slice(0, cut)}/.removing-${now.top.slice(cut + 1)}-${Date.now()}`;
+    const moved = cut > 0 && (await exec("mv", [now.top, aside], { on }).catch(() => ({ code: 1 }))).code === 0;
+    if (!moved) {
+      const force = now.dirty || now.mods > 0;
+      const r = await git(now.main, ["worktree", "remove", ...(force ? ["--force"] : []), now.top], on, 600_000);
+      return r.ok ? "removed" : r.err || "git worktree remove failed.";
+    }
+    // Not awaited: rm runs on after the dialog closes.
+    exec("sh", ["-c", 'nohup rm -rf "$1" >/dev/null 2>&1 &', "sh", aside], { on }).catch(() => {});
+    const pruned = await git(now.main, ["worktree", "prune"], on);
+    const list = await git(now.main, ["worktree", "list", "--porcelain"], on);
+    return pruned.ok && list.ok && !list.out.split("\n").includes(`worktree ${now.top}`)
+      ? "removed" : pruned.err || "Moved aside, but git still lists it: run git worktree prune.";
+  }
+
   toggle(id, cx) {
-    if (this.busy || this.result[id] === "removed") return;
+    if (this.busy || this.result[id] === "removed" || this.list.find((c) => c.id === id)?.live) return;
     this.picked.has(id) ? this.picked.delete(id) : this.picked.add(id);
     cx.notify();
   }
@@ -119,12 +142,16 @@ export default class Cleanup extends View {
     const chk = this.check[c.id], res = this.result[c.id];
     const on = this.picked.has(c.id);
     const removed = res === "removed";
+    const off = c.live && !removed;
     const s = c.issue?.state;
-    const tag = c.reason === "closed" && s
+    const tag = c.live ? div().flex_none().text_size(11).text_color(t.working ?? t.dim).child("agent at work")
+      : c.reason === "active" ? div().flex_none().text_size(11).text_color(t.dim).child(c.last ? `active ${ago(Date.now() - c.last)} ago` : "")
+      : c.reason === "closed" && s
       ? div().flex_none().px(5).h(17).rounded(5).flex().items_center().text_size(10.5).font_semibold()
         .bg((s.color ?? t.dim) + "22").text_color(s.color ?? t.dim).child(s.name ?? s.type)
       : div().flex_none().text_size(11).text_color(t.dim).child(c.last ? `quiet ${ago(Date.now() - c.last)}` : "no activity seen");
-    const note = res && !removed && res !== "removing" ? [res, t.blocked]
+    const note = off ? ["An agent is working or waiting on you here: finish or close it first", t.dim]
+      : res && !removed && res !== "removing" ? [res, t.blocked]
       : !chk ? ["checking…", t.dim]
       : chk.error ? [chk.error, t.blocked]
       : chk.dirty ? ["Uncommitted changes: they'd be lost", t.blocked]
@@ -133,8 +160,8 @@ export default class Cleanup extends View {
       : ["Clean: nothing to lose", t.dim];
     const sub = [c.issue ? `${c.issue.identifier} ${c.issue.title ?? ""}` : "No Linear issue", c.last && `last activity ${ago(Date.now() - c.last)} ago`].filter(Boolean).join(" · ");
     return h_flex().id(`clean-${c.id}`).flex_none().gap(10).px(10).py(7).rounded(7).items_center()
-      .when(!removed && !this.busy, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover)))
-      .when(removed, (el) => el.opacity(0.5))
+      .when(!removed && !off && !this.busy, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover)))
+      .when(removed || off, (el) => el.opacity(0.5))
       .on_click((_e, cx) => this.toggle(c.id, cx))
       .child(removed
         ? svg("mods/workspace-chrome/circle-check.svg").size(16).flex_none().text_color(t.done ?? t.accent)
@@ -158,6 +185,8 @@ export default class Cleanup extends View {
       h_flex().id(id).h(32).px(14).items_center().rounded(8).border_1().border_color(id === "cancel" ? t.input : bg).bg(bg).text_color(fg)
         .when(off, (el) => el.opacity(0.45)).when(!off, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))).on_click(onClick).child(label);
     const removed = Object.values(this.result).filter((r) => r === "removed").length;
+    const suggested = this.list.filter((c) => c.reason !== "active"), others = this.list.filter((c) => c.reason === "active");
+    const heading = (id, label) => div().id(id).px(10).pt(8).pb(2).text_size(11).font_semibold().text_color(t.dim).child(label);
     return v_flex()
       .id("cleanup")
       .track_focus(this.handle)
@@ -171,10 +200,14 @@ export default class Cleanup extends View {
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("Clean up worktrees"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().text_color(t.muted).child("Their Linear issue is closed, or nothing happened in them for days (5 without a Linear issue, 7 with an open one). Only closed, safe ones start ticked. Removing one closes its space and agents and deletes the worktree folder; the branch stays."))
+      .child(div().text_color(t.muted).child("Suggested: their Linear issue is closed, or nothing happened in them for days (5 without a Linear issue, 7 with an open one), and not used in the last 2 days. Only closed, safe ones start ticked; pick any other by hand. Removing one closes its space and agents and deletes the worktree folder; the branch stays."))
       .child(v_flex().id("cleanup-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar()
-        .when(!this.list.length, (el) => el.child(div().p(10).text_color(t.dim).child("Nothing to clean up.")))
-        .children(this.list.map((c) => this.row(c, t))))
+        .when(!this.list.length, (el) => el.child(div().p(10).text_color(t.dim).child("No worktrees.")))
+        .when(suggested.length > 0, (el) => el.child(heading("cleanup-suggested", "Look finished")))
+        .when(!suggested.length && this.list.length > 0, (el) => el.child(div().px(10).py(4).text_size(11.5).text_color(t.dim).child("None look finished.")))
+        .children(suggested.map((c) => this.row(c, t)))
+        .when(others.length > 0, (el) => el.child(heading("cleanup-others", "Other worktrees")))
+        .children(others.map((c) => this.row(c, t))))
       .child(h_flex().justify_end().gap(8).text_size(12).items_center()
         .when(this.done, (el) => el.child(div().flex_1().text_color(t.dim).child(`Removed ${removed} of ${Object.keys(this.result).length}`)))
         .child(button("cancel", this.done ? "Close" : "Cancel", t.raised, t.foreground, () => !this.busy && this.close()))

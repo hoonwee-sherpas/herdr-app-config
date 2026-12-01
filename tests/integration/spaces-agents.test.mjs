@@ -495,10 +495,23 @@ test("worktrees whose issue is closed, or not visited in days (5 without an issu
   const o = host.overlays.at(-1);
   assert.equal(o.mod, "worktree-cleanup");
   assert.equal(o.kind, "dialog");
-  assert.deepEqual(o.props.candidates.map((c) => c.id), ["done", "notice", "quiet"]);
+  assert.deepEqual(o.props.candidates.map((c) => [c.id, c.reason, c.live]),
+    [["done", "closed", false], ["notice", "quiet", false], ["quiet", "quiet", false],
+      ["open", "active", false], ["busy", "active", true], ["recent", "active", false], ["ops", "active", false]],
+    "the finished-looking ones, then every other worktree in the list's order, to pick by hand; never the main checkout");
 });
 
-test("with nothing finished there's no cleanup button; it works in manual order too", async () => {
+test("a worktree still in use isn't offered, even when Linear has closed its issue (as stale)", async () => {
+  worktrees();
+  byActivity({ "a-recent": 2 * H }, { quiet: 9 * D, open: 6 * D, done: 1 * D, notice: 6 * D, ops: 4 * D });
+  const { v, cx } = await mount();
+  await cx.tick();
+  await cx.settle();
+  v.render();
+  assert.deepEqual(v.cleanup.map((c) => c.id), ["notice", "quiet"], "done was used yesterday");
+});
+
+test("with nothing finished the cleanup button stays, without a count, to pick by hand; it works in manual order too", async () => {
   worktrees();
   localStorage.setItem("spaces.sort", "manual");
   const { v, cx } = await mount();
@@ -506,7 +519,12 @@ test("with nothing finished there's no cleanup button; it works in manual order 
   await cx.settle();
   assert.ok(byId(v.render(), "cleanup"), "manual order still offers it");
   host.spaces = host.spaces.filter((w) => !["done", "quiet", "notice"].includes(w.id));
-  assert.equal(byId(v.render(), "cleanup"), null);
+  const button = byId(v.render(), "cleanup");
+  assert.equal(text(button), "", "no count");
+  button.handlers.on_click({}, cx);
+  assert.deepEqual(host.overlays.at(-1).props.candidates.map((c) => c.id), ["open", "busy", "recent", "ops"]);
+  host.spaces = host.spaces.filter((w) => w.id === "main");
+  assert.equal(byId(v.render(), "cleanup"), null, "no worktrees, no button");
 });
 
 // ---- worktree cards: the issue's state down the left, its Linear issue and PR below
