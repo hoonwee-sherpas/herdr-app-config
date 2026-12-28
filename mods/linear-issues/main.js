@@ -17,10 +17,17 @@ import { searchBar, sideNav, navState } from "./sidenav.js";
 
 const POLL_MS = 3 * 60 * 1000;
 const REPO = () => `${home()}/Sherpas/basecamp`;
-const QUERY = `{ viewer { assignedIssues(first: 250, orderBy: updatedAt,
-  filter: { state: { type: { nin: ["completed", "canceled", "duplicate"] } } }) {
+const OPEN = `filter: { state: { type: { nin: ["completed", "canceled", "duplicate"] } } }`;
+const QUERY = `{ viewer { assignedIssues(first: 250, orderBy: updatedAt, ${OPEN}) {
   nodes { ${ISSUE_FIELDS} } } }
   workflowStates(first: 250) { nodes { ${STATE_FIELDS} } } }`;
+// The open projects I lead with their open issues, so a project I lead shows even
+// when none of its issues is mine. Its own request: with my issues in the same
+// one, or more than 20 x 50, Linear answers "Query too complex".
+const LED_QUERY = `{ projects(first: 20, filter: { lead: { isMe: { eq: true } }, state: { nin: ["completed", "canceled"] } }) {
+  nodes { name issues(first: 50, ${OPEN}) { nodes { ${ISSUE_FIELDS} } } } } }`;
+// Shared like MINE_KEY: { at, projects: [{ name, issues }] }, the projects I lead.
+export const LED_KEY = "linear.led";
 // Workflow state types, most active first.
 const TYPE_RANK = { started: 0, unstarted: 1, backlog: 2, triage: 3 };
 const URGENCY = { blocked: 0, done: 1, working: 2, idle: 3 };
@@ -71,6 +78,7 @@ export default class LinearIssues extends View {
     // In the floating window there's no detail block: the window splits itself.
     if (props()?.overlay) this.inline = new Detail(cx, () => setShared(DETAIL_KEY, null));
     this.issues = [];
+    this.led = [];
     this.error = null;
     this.loading = false;
     this.fetchedAt = null;
@@ -92,7 +100,7 @@ export default class LinearIssues extends View {
     this.stateError = null;
     // Start from the shared cache; fetch now only if it's older than a poll.
     this.adopt();
-    if (!fresh(shared(MINE_KEY), POLL_MS) || !shared(STATES_KEY)) this.refresh(cx);
+    if (!fresh(shared(MINE_KEY), POLL_MS) || !fresh(shared(LED_KEY), POLL_MS) || !shared(STATES_KEY)) this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
     // Commands for keys and scripts (herdr-app do linear-issues.<command>):
     // refresh, go:<ID> (its space, else Linear), detail:<ID>, web:<ID>, worktree:<ID>.
@@ -142,7 +150,11 @@ export default class LinearIssues extends View {
   }
 
   patch(identifier, state) {
-    this.issues = this.issues.map((i) => (i.identifier === identifier ? { ...i, state } : i));
+    const set = (list) => list.map((i) => (i.identifier === identifier ? { ...i, state } : i));
+    this.issues = set(this.issues);
+    this.led = this.led.map((p) => ({ ...p, issues: set(p.issues) }));
+    const led = shared(LED_KEY);
+    if (led?.projects) setShared(LED_KEY, { ...led, projects: this.led });
   }
 
   web(issue) {
@@ -162,12 +174,15 @@ export default class LinearIssues extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const d = await gql(QUERY);
+        // Projects I lead are extra: if they fail, my issues still show (with the last ones).
+        const [d, l] = await Promise.all([gql(QUERY), gql(LED_QUERY).catch(() => null)]);
         this.issues = d.viewer.assignedIssues.nodes;
+        if (l) this.led = (l.projects?.nodes ?? []).map((p) => ({ name: p.name, issues: p.issues?.nodes ?? [] }));
         this.steps = startedSteps(d.workflowStates.nodes);
         this.error = null;
-        this.fetchedAt = Date.now();
+        this.fetchedAt = this.ledAt = Date.now();
         setShared(MINE_KEY, { at: this.fetchedAt, issues: this.issues });
+        setShared(LED_KEY, { at: this.fetchedAt, projects: this.led });
         setShared(STATES_KEY, { at: this.fetchedAt, nodes: d.workflowStates.nodes });
       } catch (e) {
         this.error = errorText(e);
@@ -181,6 +196,8 @@ export default class LinearIssues extends View {
   // Takes the shared cache when it's newer than what this copy has (another
   // copy or the search popup fetched since). Cheap: render calls it.
   adopt() {
+    const led = shared(LED_KEY);
+    if (led?.projects && led.at > (this.ledAt ?? 0)) { this.led = led.projects; this.ledAt = led.at; }
     const mine = shared(MINE_KEY);
     if (!mine?.issues || mine.at <= (this.fetchedAt ?? 0)) return;
     this.issues = mine.issues;
@@ -190,20 +207,29 @@ export default class LinearIssues extends View {
   }
 
   // The issues shown: Backlog only when asked, and only those the search matches.
-  shown() {
+  shown(list = this.issues) {
     const q = this.term.trim().toLowerCase();
-    return this.issues.filter((i) => this.backlog || i.state.type !== "backlog")
+    return list.filter((i) => this.backlog || i.state.type !== "backlog")
       .filter((i) => !q || i.identifier.toLowerCase().includes(q) || i.title.toLowerCase().includes(q));
   }
 
   // [{ key, name, items }]: by workflow state, or by project with each project's
   // issues in state order. Projects with more started issues come first; no project last.
+  // By project, the projects I lead are there too, with their issues others have
+  // (marked `others`), and listed even when empty unless a search is on.
   groups() {
     const by = new Map();
-    for (const i of this.shown()) {
-      const name = this.mode === "state" ? i.state.name : i.project?.name ?? NO_PROJECT;
-      if (!by.has(name)) by.set(name, { key: `${this.mode}:${name}`, name, state: i.state, items: [] });
-      by.get(name).items.push(i);
+    const add = (name, i) => {
+      if (!by.has(name)) by.set(name, { key: `${this.mode}:${name}`, name, state: i?.state, items: [] });
+      if (i) by.get(name).items.push(i);
+    };
+    for (const i of this.shown()) add(this.mode === "state" ? i.state.name : i.project?.name ?? NO_PROJECT, i);
+    if (this.mode === "project") {
+      const mine = new Set(this.issues.map((i) => i.identifier));
+      for (const p of this.led) {
+        if (!this.term.trim()) add(p.name);
+        for (const i of this.shown(p.issues)) if (!mine.has(i.identifier)) add(p.name, { ...i, others: true });
+      }
     }
     const list = [...by.values()];
     if (this.mode === "state") return list.sort((a, b) => stateOrder(a.state, b.state));
@@ -242,8 +268,9 @@ export default class LinearIssues extends View {
 
   // Agents in the spaces that work on this issue, most urgent first.
   agentsFor(matched) {
+    if (!matched.length) return [];
     const ids = new Set(matched.map((s) => s.id));
-    return agents().filter((a) => ids.has(a.space)).sort(byUrgency);
+    return (this.frameAgents ?? agents()).filter((a) => ids.has(a.space)).sort(byUrgency);
   }
 
   // Right side, a button to the issue's space: the agent's program icon and status
@@ -295,6 +322,8 @@ export default class LinearIssues extends View {
         onPick: (s, cx) => this.pickState(issue, s, cx) }))
       .child(div().w(70).flex_none().text_size(11).text_color(t.muted).child(issue.identifier))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(issue.title))
+      .when(Boolean(issue.others), (el) => el.child(div().id(`li-who-${issue.identifier}`).flex_none().max_w(90).truncate()
+        .text_size(10).text_color(t.dim).child(issue.assignee?.name ?? "Unassigned")))
       .when(Boolean(parent), (el) => el.child(div().id(`li-parent-${issue.identifier}`).flex_none().px(5).rounded(4)
         .text_size(10).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
         .tooltip(`${parent.identifier} ${parent.title ?? ""}`.trim())
@@ -330,6 +359,7 @@ export default class LinearIssues extends View {
   renderList() {
     const t = theme();
     const all = spaces();
+    this.frameAgents = agents(); // once per draw, not once per issue
     const groups = this.groups();
     const ago = this.fetchedAt ? `${Math.max(0, Math.round((Date.now() - this.fetchedAt) / 60000))}m ago` : "";
     return v_flex().id("linear-issues").size_full().min_h(0).rounded(10).overflow_hidden()
@@ -385,6 +415,8 @@ export default class LinearIssues extends View {
     const show = picked === "*" ? groups : groups.filter((g) => g.name === picked);
     const body = v_flex().id("li-list").size_full().min_h(0).overflow_y_scrollbar().p(6).gap(2)
       .when(!this.loading && !this.error && show.length === 0, (el) => el.child(this.empty(t)))
+      .when(picked !== "*" && show[0]?.items.length === 0, (el) => el.child(div().p(10).text_color(t.dim)
+        .child(this.backlog ? "No open issues in this project." : "No open issues here outside Backlog.")))
       .children(show.flatMap((g) => [
         ...(picked === "*" ? [h_flex().id(`li-sub-${g.name}`).h(26).flex_none().px(8).gap(7).items_center()
           .text_size(11).font_semibold().text_color(t.muted)
@@ -395,7 +427,7 @@ export default class LinearIssues extends View {
       ]));
     return sideNav(t, {
       id: "li-nav", picked, body, state: this.nav, onResized: (w) => save("navWidth", w),
-      entries: [{ key: "*", label: "All", count: this.shown().length }, ...groups.map((g) => ({ key: g.name, label: g.name, count: g.items.length }))],
+      entries: [{ key: "*", label: "All", count: groups.reduce((n, g) => n + g.items.length, 0) }, ...groups.map((g) => ({ key: g.name, label: g.name, count: g.items.length }))],
       onPick: (key) => { this.project = key; save("project", key); },
     });
   }

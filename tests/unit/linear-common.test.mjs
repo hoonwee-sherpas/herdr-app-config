@@ -39,6 +39,21 @@ test("spacesFor matches the identifier as a whole word in branch, folder or name
     { id: 5, name: "other" },
   ];
   assert.deepEqual(spacesFor("PRD-102", all).map((s) => s.id), [1, 3, 4]);
+  assert.deepEqual(spacesFor("prd-1025", all).map((s) => s.id), [2]);
+  assert.deepEqual(spacesFor("PRD-10", all), []);
+  assert.deepEqual(spacesFor("RD-102", all), [], "not the tail of another identifier");
+  const two = [{ id: 6, branch: "prd-1-and-prd-2", name: "PRD-1" }];
+  assert.deepEqual(spacesFor("PRD-1", two).map((s) => s.id), [6], "once, though it carries it twice");
+  assert.deepEqual(spacesFor("PRD-2", two).map((s) => s.id), [6]);
+});
+
+test("spacesFor stays quick for a long list: 400 issues over 60 spaces", () => {
+  const all = Array.from({ length: 60 }, (_, i) => ({ id: i, branch: `feature/prd-${11000 + i}`, folder: `/w/feature-prd-${11000 + i}`, name: `Space ${i}` }));
+  const start = performance.now();
+  let hits = 0;
+  for (let n = 0; n < 400; n++) hits += spacesFor(`PRD-${11000 + (n % 80)}`, all).length;
+  assert.equal(hits, 300);
+  assert.ok(performance.now() - start < 50);
 });
 
 test("gql sends the query through curl with the key read from the keychain", async () => {

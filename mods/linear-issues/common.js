@@ -109,9 +109,21 @@ export function statePicker(t, { id, state, steps, states, open, onOpen, onPick,
 }
 
 // Spaces whose branch, folder or name carries the identifier (not prd-102 in prd-1025).
+// A list draws this for every issue, so each spaces() list is indexed once (by
+// every identifier its spaces carry) and looked up after that.
+const ID = /(?<![a-z0-9])[a-z0-9]+-\d+(?!\d)/g;
+const indexes = new WeakMap();
 export function spacesFor(identifier, all) {
-  const re = new RegExp(`(^|[^a-z0-9])${identifier.toLowerCase()}($|[^0-9])`);
-  return all.filter((s) => [s.branch, s.folder, s.name].some((v) => v && re.test(v.toLowerCase())));
+  let index = indexes.get(all);
+  if (!index) {
+    index = new Map();
+    for (const s of all) {
+      const ids = new Set([s.branch, s.folder, s.name].flatMap((v) => (v ? v.toLowerCase().match(ID) ?? [] : [])));
+      for (const id of ids) (index.get(id) ?? index.set(id, []).get(id)).push(s);
+    }
+    indexes.set(all, index);
+  }
+  return index.get(identifier.toLowerCase()) ?? [];
 }
 
 export const openUrl = (url) => exec("open", [url]).catch(() => {});

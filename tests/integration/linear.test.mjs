@@ -6,7 +6,7 @@ import { host } from "herdr";
 import { makeCx, key, mouse } from "../fakes/cx.mjs";
 import { byId, all, text } from "../fakes/element.mjs";
 import LinearSearch from "../../mods/linear-search/main.js";
-import LinearIssues from "../../mods/linear-issues/main.js";
+import LinearIssues, { LED_KEY } from "../../mods/linear-issues/main.js";
 import { MINE_KEY, STATES_KEY, DETAIL_KEY } from "../../mods/linear-issues/common.js";
 import { details } from "../../mods/linear-issues/detail.js";
 
@@ -35,7 +35,7 @@ beforeEach(() => {
   };
 });
 const ok = (data) => ({ code: 0, stdout: JSON.stringify({ data }), stderr: "" });
-const cache = (at = Date.now()) => { host.shared[MINE_KEY] = { at, issues: [A, B] }; host.shared[STATES_KEY] = { at, nodes: [] }; };
+const cache = (at = Date.now()) => { host.shared[MINE_KEY] = { at, issues: [A, B] }; host.shared[STATES_KEY] = { at, nodes: [] }; host.shared[LED_KEY] = { at, projects: [] }; };
 
 async function mount(View) {
   const cx = makeCx();
@@ -122,7 +122,7 @@ test("search: a Linear error is shown, not thrown", async () => {
 
 test("panel: a stale cache is refetched and shared with the popup", async () => {
   const { v } = await mount(LinearIssues);
-  assert.equal(api.length, 1);
+  assert.equal(api.length, 2, "my issues, and the projects I lead");
   assert.deepEqual(v.issues.map((i) => i.identifier), ["PRD-1", "PRD-2"]);
   assert.ok(host.shared[MINE_KEY].at > 0);
   assert.ok(host.shared[STATES_KEY]);
@@ -152,6 +152,7 @@ const OTHER = { ...ws("Elsewhere", "started", 0), team: { id: "t-ops", key: "OPS
 const mineWith = (...issues) => {
   host.shared[MINE_KEY] = { at: Date.now(), issues };
   host.shared[STATES_KEY] = { at: Date.now(), nodes: [DONE, OTHER, DOING, TODO] };
+  host.shared[LED_KEY] = { at: Date.now(), projects: [] };
 };
 // Linear answers issueUpdate with whatever state was asked for; `updates` records them.
 let updates;
@@ -264,13 +265,48 @@ test("detail: a status changed in the list shows in the open detail", async () =
 });
 
 // ---- by project: a side nav (All, then each project) beside the picked one's issues, a search on top
-const inProject = (n, project, title = `Issue ${n}`) => issue(n, title, "started", { project: project ? { name: project } : null });
+const inProject = (n, project, title = `Issue ${n}`, extra = {}) => issue(n, title, "started", { project: project ? { name: project } : null, ...extra });
 const navIds = (root) => all(root, (e) => /^li-nav-/.test(String(e.props.id))).map((e) => e.props.id);
 const rowIds = (root) => all(root, (e) => /^li-PRD-\d+$/.test(String(e.props.id))).map((e) => e.props.id.slice(3));
 function mine(...issues) {
   host.shared[MINE_KEY] = { at: Date.now(), issues };
   host.shared[STATES_KEY] = { at: Date.now(), nodes: [] };
+  host.shared[LED_KEY] ??= { at: Date.now(), projects: [] };
 }
+const led = (...projects) => { host.shared[LED_KEY] = { at: Date.now(), projects }; };
+
+test("panel: projects I lead show by project even with none of my issues, others' issues named", async () => {
+  const theirs = inProject(5, "매핑 규칙", "Rules UI", { assignee: { name: "Kim" } });
+  const nobody = inProject(6, "매핑 규칙", "Rules API", { assignee: null });
+  led({ name: "매핑 규칙", issues: [inProject(1, "매핑 규칙"), theirs, nobody] }, { name: "MDM 연구", issues: [] });
+  mine(inProject(1, "매핑 규칙"), inProject(2, "상시"));
+  const { v, cx } = await mount(LinearIssues);
+  let root = v.render();
+  assert.deepEqual(navIds(root), ["li-nav-*", "li-nav-매핑 규칙", "li-nav-상시", "li-nav-MDM 연구"]);
+  assert.match(text(byId(root, "li-nav-매핑 규칙")), /매핑 규칙\s*3/, "my issue once, plus the two others");
+  assert.match(text(byId(root, "li-nav-*")), /All\s*4/);
+  assert.equal(byId(root, "li-who-PRD-1"), null, "mine: no name");
+  assert.match(text(byId(root, "li-who-PRD-5")), /Kim/);
+  assert.match(text(byId(root, "li-who-PRD-6")), /Unassigned/);
+  byId(root, "li-nav-MDM 연구").handlers.on_click({}, cx);
+  assert.match(text(v.render()), /No open issues here outside Backlog/);
+  v.search.type("rules", cx);
+  assert.deepEqual(navIds(v.render()), ["li-nav-*", "li-nav-매핑 규칙"], "a search drops empty projects");
+  // By state it stays my issues.
+  byId(v.render(), "li-by-state").handlers.on_click({}, cx);
+  v.search.type("", cx);
+  assert.deepEqual(rowIds(v.render()).sort(), ["PRD-1", "PRD-2"]);
+});
+
+test("panel: the projects I lead come in their own request; if it fails my issues still show", async () => {
+  const before = host.exec;
+  host.exec = async (cmd, args) => (args[3]?.includes("lead:") ? (api.push(JSON.parse(args[3]).query), { code: 0, stdout: JSON.stringify({ errors: [{ message: "Query too complex" }] }), stderr: "" }) : before(cmd, args));
+  const { v } = await mount(LinearIssues);
+  assert.deepEqual(v.issues.map((i) => i.identifier), ["PRD-1", "PRD-2"]);
+  assert.doesNotMatch(text(v.render()), /Couldn't load/);
+  assert.ok(api.some((q) => /projects\(first: 20, filter: \{ lead: \{ isMe: \{ eq: true \} \}/.test(q)));
+  assert.ok(!api.some((q) => q.includes("lead:") && q.includes("assignedIssues")), "never in one request");
+});
 
 test("panel: by project, a side nav lists All and each project with its count", async () => {
   mine(inProject(1, "상시"), inProject(2, "Agent"), inProject(3, "상시"), inProject(4, null));
