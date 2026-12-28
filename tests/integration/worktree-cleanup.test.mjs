@@ -192,3 +192,14 @@ test("if git still lists it after pruning, the dialog says so instead of claimin
   assert.match(text(byId(v.render(), "clean-done")), /git still lists it/);
   assert.match(text(v.render()), /Removed 0 of 1/);
 });
+
+test("a space whose folder is already gone starts ticked, and removing just closes it", async () => {
+  const { v, cx } = await open([cand("gone", "gone", { issue: null })]);
+  assert.deepEqual([...v.picked], ["gone"]);
+  assert.match(text(byId(v.render(), "clean-gone")), /Folder gone.*already deleted: this closes the space/s);
+  byId(v.render(), "remove").handlers.on_click({}, cx);
+  await cx.settle();
+  assert.deepEqual(host.ran("space.close"), [{ id: "gone", confirmed: true }]);
+  assert.ok(!gitCalls().some(([, a]) => a.startsWith("worktree")), "no git: there's nothing left to remove");
+  assert.match(text(v.render()), /Removed 1 of 1/);
+});

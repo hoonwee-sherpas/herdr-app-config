@@ -437,6 +437,27 @@ test("a checkout and its worktrees move as one, by their most active; inside it 
   assert.deepEqual(rowIds(v.render()), ["space-main", "space-w2", "space-w1", "space-other"]);
 });
 
+test("with two spaces on the main checkout, the worktrees go under the one named after the repo, which they lift", async () => {
+  host.spaces = [{ ...space("side", "SG task"), folder: "/r/basecamp" }, space("other", "Other"), { ...space("main", "basecamp"), folder: "/r/basecamp" }, { ...space("w1", "W1"), folder: "/r/w1" }];
+  host.agents = [agentIn("side"), agentIn("other"), agentIn("main"), agentIn("w1", "blocked")];
+  host.panes = ["side", "main", "w1"].map((id) => ({ pane: `p-${id}`, tab: `t-${id}`, terminal: `a-${id}`, cwd: id === "w1" ? "/r/w1" : "/r/basecamp", program: claude }));
+  host.exec = async (cmd, args, { cwd }) => {
+    if (!cwd?.startsWith("/r/")) return { code: 128, stdout: "", stderr: "fatal: not a git repository" };
+    if (args.includes("status")) return { code: 0, stdout: "# branch.head x\n", stderr: "" };
+    if (args.includes("--show-toplevel")) return { code: 0, stdout: `${cwd}\n`, stderr: "" };
+    if (args.includes("--git-common-dir")) return { code: 0, stdout: "/r/basecamp/.git\n", stderr: "" };
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  byActivity({ "a-side": 5 * 60_000, "a-other": 10 * 60_000, "a-main": 3 * D });
+  const { v, cx } = await mount();
+  await cx.tick();
+  await cx.settle();
+  assert.deepEqual(rowIds(v.render()), ["space-main", "space-w1", "space-side", "space-other"]);
+  localStorage.setItem("spaces.sort", "manual");
+  v.sortBy = "manual";
+  assert.deepEqual(rowIds(v.render()), ["space-side", "space-other", "space-main", "space-w1"], "in your own order too");
+});
+
 test("the header switches to your own order and back, and remembers it", async () => {
   host.spaces = [space("old", "Old"), space("fresh", "Fresh")];
   host.agents = [agentIn("old"), agentIn("fresh", "working")];
@@ -509,6 +530,25 @@ test("a worktree still in use isn't offered, even when Linear has closed its iss
   await cx.settle();
   v.render();
   assert.deepEqual(v.cleanup.map((c) => c.id), ["notice", "quiet"], "done was used yesterday");
+});
+
+test("a space whose folder was deleted outside Herdr says so, and is offered for cleanup, ticked, to close", async () => {
+  worktrees();
+  const base = host.exec;
+  host.exec = async (cmd, args, opts = {}) => {
+    if (opts.cwd === "/r/prd-1") return Promise.reject(new Error("No such file or directory"));
+    if (cmd === "test") return { code: args[1] === "/r/prd-1" ? 1 : 0, stdout: "", stderr: "" };
+    return base(cmd, args, opts);
+  };
+  const { v, cx } = await mount();
+  await cx.tick();
+  await cx.settle();
+  const root = v.render();
+  assert.match(text(byId(root, "gone-quiet")), /Folder gone/);
+  assert.equal(byId(root, "card-quiet"), null, "not a worktree card any more");
+  const gone = v.cleanup.find((c) => c.id === "quiet");
+  assert.equal(gone.reason, "gone");
+  assert.match(byId(root, "cleanup").calls.find(([n]) => n === "tooltip")?.[1][0] ?? "", /1 whose folder was deleted/);
 });
 
 test("with nothing finished the cleanup button stays, without a count, to pick by hand; it works in manual order too", async () => {

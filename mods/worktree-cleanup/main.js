@@ -1,7 +1,8 @@
 // Clean up worktrees: a dialog listing every worktree space, opened from the
 // Spaces list with props { candidates: [{ id, name, folder, machine,
-// reason: "closed" | "quiet" | "active", live, last, issue }] }. First the ones
-// that look finished (their Linear issue is closed, or nothing happened in them
+// reason: "gone" | "closed" | "quiet" | "active", live, last, issue }] }. First the
+// ones that look finished (the folder was deleted outside Herdr, so only the
+// space is left to close; their Linear issue is closed, or nothing happened in them
 // for 5 days without a Linear issue, a week with an open one; never one used in
 // the last 2 days, whatever its issue says), then the rest ("active"), to pick
 // by hand. One with an agent working or waiting on you (`live`) can't be picked.
@@ -78,6 +79,7 @@ export default class Cleanup extends View {
     this.busy = false;
     cx.spawn(async (cx) => {
       await Promise.all(this.list.map(async (c) => {
+        if (c.reason === "gone") { this.check[c.id] = { gone: true }; if (!c.live) this.picked.add(c.id); cx.notify(); return; }
         try { this.check[c.id] = await inspect(c.folder, c.machine ?? undefined); } catch (e) { this.check[c.id] = { error: String(e?.message ?? e) }; }
         if (c.reason === "closed" && safe(this.check[c.id])) this.picked.add(c.id);
         cx.notify();
@@ -109,6 +111,7 @@ export default class Cleanup extends View {
 
   // "removed", or why not.
   async removeOne(c) {
+    if (c.reason === "gone") { run("space.close", { id: c.id, confirmed: true }); return "removed"; }
     const on = c.machine ?? undefined;
     const was = this.check[c.id];
     const now = await inspect(c.folder, on);
@@ -146,12 +149,15 @@ export default class Cleanup extends View {
     const s = c.issue?.state;
     const tag = c.live ? div().flex_none().text_size(11).text_color(t.working ?? t.dim).child("agent at work")
       : c.reason === "active" ? div().flex_none().text_size(11).text_color(t.dim).child(c.last ? `active ${ago(Date.now() - c.last)} ago` : "")
+      : c.reason === "gone" ? div().flex_none().px(5).h(17).rounded(5).flex().items_center().text_size(10.5).font_semibold()
+        .bg(t.blocked + "22").text_color(t.blocked).child("Folder gone")
       : c.reason === "closed" && s
       ? div().flex_none().px(5).h(17).rounded(5).flex().items_center().text_size(10.5).font_semibold()
         .bg((s.color ?? t.dim) + "22").text_color(s.color ?? t.dim).child(s.name ?? s.type)
       : div().flex_none().text_size(11).text_color(t.dim).child(c.last ? `quiet ${ago(Date.now() - c.last)}` : "no activity seen");
     const note = off ? ["An agent is working or waiting on you here: finish or close it first", t.dim]
       : res && !removed && res !== "removing" ? [res, t.blocked]
+      : chk?.gone ? ["Its folder was already deleted: this closes the space and its terminals", t.dim]
       : !chk ? ["checking…", t.dim]
       : chk.error ? [chk.error, t.blocked]
       : chk.dirty ? ["Uncommitted changes: they'd be lost", t.blocked]
@@ -200,7 +206,7 @@ export default class Cleanup extends View {
       .child(h_flex().items_center()
         .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("Clean up worktrees"))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().text_color(t.muted).child("Suggested: their Linear issue is closed, or nothing happened in them for days (5 without a Linear issue, 7 with an open one), and not used in the last 2 days. Only closed, safe ones start ticked; pick any other by hand. Removing one closes its space and agents and deletes the worktree folder; the branch stays."))
+      .child(div().text_color(t.muted).child("Suggested: their folder was deleted, their Linear issue is closed, or nothing happened in them for days (5 without a Linear issue, 7 with an open one), and not used in the last 2 days. Only closed, safe ones start ticked; pick any other by hand. Removing one closes its space and agents and deletes the worktree folder; the branch stays."))
       .child(v_flex().id("cleanup-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar()
         .when(!this.list.length, (el) => el.child(div().p(10).text_color(t.dim).child("No worktrees.")))
         .when(suggested.length > 0, (el) => el.child(heading("cleanup-suggested", "Look finished")))

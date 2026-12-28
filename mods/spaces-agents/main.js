@@ -210,7 +210,7 @@ export function activityBand(last, live, now) {
 
 /**
  * Every worktree space, for the cleanup dialog. First the ones that look
- * finished: their Linear issue is closed ("closed"), or nothing happened in them
+ * finished: their folder was deleted outside Herdr ("gone"), their Linear issue is closed ("closed"), or nothing happened in them
  * for a while ("quiet"): 5 days for one with no Linear issue, a week for one
  * whose issue is still open. Then the rest ("active"), to pick by hand: still in
  * use (an agent working or waiting on you, `live`, or anything in the last 2
@@ -221,6 +221,11 @@ export const QUIET_NO_ISSUE = 5 * DAY, QUIET_OPEN_ISSUE = 7 * DAY, IN_USE = 2 * 
 export function worktreeList(rows, activity, now) {
   const out = [];
   for (const r of rows) {
+    if (r.w && r.gone) {
+      const { live, last } = activity(r.w);
+      out.push({ id: r.w.id, name: r.w.name, folder: r.folder, machine: r.w.machine ?? null, reason: "gone", live: Boolean(live), last: last || null, issue: null });
+      continue;
+    }
     if (!r.w || !r.g?.linked) continue;
     const { live, last } = activity(r.w);
     const quietFor = r.issue ? QUIET_OPEN_ISSUE : QUIET_NO_ISSUE;
@@ -231,6 +236,19 @@ export function worktreeList(rows, activity, now) {
       issue: i ? { identifier: i.identifier, title: i.title, state: i.state } : null });
   }
   return [...out.filter((c) => c.reason !== "active"), ...out.filter((c) => c.reason === "active")];
+}
+
+// Each repo's space its worktrees are listed under: repo -> space id. The one
+// named after the repo ("basecamp"), else the first on its main checkout.
+export function homes(rows) {
+  const home = new Map(), named = new Set();
+  for (const r of rows) {
+    if (!r.w || !r.g || r.g.linked) continue;
+    const isNamed = r.w.name.toLowerCase() === r.g.name.toLowerCase();
+    if (!home.has(r.g.repo) || (isNamed && !named.has(r.g.repo))) home.set(r.g.repo, r.w.id);
+    if (isNamed) named.add(r.g.repo);
+  }
+  return home;
 }
 
 const famIndent = (fam) => (fam ? 12 + fam.depth * 16 : 0);
@@ -279,6 +297,7 @@ export default class Spaces extends View {
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
+    this.gone = new Set(); // where()s whose folder no longer exists (a worktree removed outside Herdr)
     this.pending = new Set(); // where()s to look at next
     this.busy = {}; // pane -> an agent working or a program in front of its shell
     this.ready = {}; // machine -> its layout was readable at the last look
@@ -511,7 +530,14 @@ export default class Spaces extends View {
     try {
       // No optional locks: a status that touched the index would wake the watch again.
       // Writes nothing under .git (index lock, fsmonitor cookie): watch() would wake on it.
-      const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"], { cwd, on });
+      const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"], { cwd, on })
+        .catch(async (e) => { if (await this.folderGone(cwd, on)) return { gone: true }; throw e; });
+      if (r.gone || (r.code !== 0 && await this.folderGone(cwd, on))) {
+        this.git[key] = null;
+        this.gone.add(key);
+        return;
+      }
+      this.gone.delete(key);
       if (r.code !== 0) {
         // Only git's own "no" is remembered as no repo; anything else is asked again.
         if (!/not a git repository/i.test(r.stderr)) this.unsure.add(key);
@@ -539,6 +565,12 @@ export default class Spaces extends View {
       this.git[key] ??= null;
       this.unsure.add(key);
     }
+  }
+
+  // Whether the folder is certainly not there (a Unix path that test -d denies).
+  async folderGone(cwd, on) {
+    if (!cwd?.startsWith("/")) return false;
+    try { return (await exec("test", ["-d", cwd], { on })).code === 1; } catch { return false; }
   }
 
   watch(repo, cx) {
@@ -629,7 +661,7 @@ export default class Spaces extends View {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null, folder: place(w, ps) }));
+    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null, folder: place(w, ps), gone: this.gone.has(where(w, ps)) }));
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
     this.trackLeft(sp);
@@ -637,11 +669,13 @@ export default class Spaces extends View {
     const issues = new Map([...Object.values(shared(SPACE_ISSUES_KEY)?.issues ?? {}), ...(shared("linear.mine")?.issues ?? [])]
       .map((x) => [x.identifier, x]));
     const out = [];
-    const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
-    for (const r of familyRows(list.filter((r) => !nested(r)).map((r) => ({ ...r, tree: null })), issues)) {
+    const top = familyRows(list.filter((r) => !nested(r)).map((r) => ({ ...r, tree: null })), issues);
+    // A repo's worktrees go under its space named after the repo ("basecamp"),
+    // else under the first of its main checkout's spaces.
+    const home = homes(top);
+    for (const r of top) {
       out.push(r);
-      if (!r.w || !r.g || r.g.linked || placed.has(r.g.repo)) continue;
-      placed.add(r.g.repo);
+      if (!r.w || !r.g || r.g.linked || home.get(r.g.repo) !== r.w.id) continue;
       const kids = familyRows(list.filter((k) => nested(k) && k.g.repo === r.g.repo).map((k) => ({ ...k, tree: "├─" })), issues);
       const last = kids.findLast((k) => k.w);
       for (const k of kids) out.push(k.w ? { ...k, tree: k === last ? "└─" : "├─" } : { ...k, tree: "├─" });
@@ -707,8 +741,9 @@ export default class Spaces extends View {
       const { live, last } = this.activity(w, ags);
       return [w.id, activityBand(last, live, now)];
     }));
+    const home = homes(list);
     for (const k of list.filter(nested)) {
-      const main = list.find((r) => r.g && !r.g.linked && r.g.repo === k.g.repo);
+      const main = list.find((r) => r.w?.id === home.get(k.g.repo));
       band.set(main.w.id, Math.min(band.get(main.w.id), band.get(k.w.id)));
     }
     list.sort((a, b) => band.get(a.w.id) - band.get(b.w.id)); // stable: within a band, the order they had
@@ -717,9 +752,9 @@ export default class Spaces extends View {
   // Opens the cleanup dialog: the worktrees that look finished (counted), then
   // the rest, to pick by hand.
   cleanupButton(t) {
-    const closed = this.cleanup.filter((c) => c.reason === "closed").length;
-    const quiet = this.cleanup.length - closed;
-    const why = [closed && `${closed} with a closed Linear issue`, quiet && `${quiet} not visited in days`].filter(Boolean).join(", ");
+    const count = (reason) => this.cleanup.filter((c) => c.reason === reason).length;
+    const gone = count("gone"), closed = count("closed"), quiet = count("quiet");
+    const why = [gone && `${gone} whose folder was deleted`, closed && `${closed} with a closed Linear issue`, quiet && `${quiet} not visited in days`].filter(Boolean).join(", ");
     return h_flex().id("cleanup").gap(3).px(5).h(18).rounded(5).items_center().text_size(10.5).cursor_pointer()
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .tooltip(why ? `Worktrees that look finished: ${why}. Click to review and remove them` : "Remove worktrees: pick which")
@@ -832,7 +867,7 @@ export default class Spaces extends View {
     const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
     return h_flex()
       .flex_1()
-      .min_w(0)
+      .min_w(where ? 56 : 0) // a few letters of the branch stay when the name is long
       .gap(5)
       .justify_end()
       .items_center()
@@ -843,7 +878,7 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree, fam, closed }, t, inCard = false) {
+  row({ w, i, g, tree, fam, closed, gone }, t, inCard = false) {
     // One highlight at a time: the focused agent's row takes it from its space.
     const on = w.active && !agents().some((a) => a.space === w.id && a.focused);
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
@@ -899,8 +934,10 @@ export default class Spaces extends View {
           .when(!inCard && (Boolean(tree) || Boolean(fam)), el => el.pl((tree ? 22 : 0) + famIndent(fam)))
           .when(Boolean(tree) || inCard, el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
           .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?")))
-          .child(div().flex_shrink(0).max_w(150).truncate().text_color(closed ? t.muted : t.foreground).child(w.name))
+          // The name gets the room the pane has; the branch beside it gives way first.
+          .child(div().min_w(0).truncate().text_color(closed || gone ? t.muted : t.foreground).child(w.name))
           .when(Boolean(closed), (el) => el.child(this.closedTag(w, closed, t)))
+          .when(Boolean(gone), (el) => el.child(this.goneTag(w, t)))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
       );
   }
@@ -956,6 +993,14 @@ export default class Spaces extends View {
       .child(svg(`mods/github/pr-${state}.svg`).size(12).flex_none().text_color(COLOR[state]))
       .child(`#${pr.number}`)
       .when(Boolean(checks), (el) => el.child(svg(`mods/github/check-${checks}.svg`).size(11).flex_none().text_color(COLOR[checks])));
+  }
+
+  // Its folder was deleted (a worktree removed outside Herdr): the space is left over.
+  goneTag(w, t) {
+    return h_flex().id(`gone-${w.id}`).flex_none().px(5).h(17).rounded(5).items_center()
+      .bg(t.blocked + "22").text_size(10.5).font_semibold().text_color(t.blocked)
+      .tooltip("Its folder was deleted. Close the space, or use the cleanup button above")
+      .child("Folder gone");
   }
 
   // The issue is closed in Linear: the state as Linear draws it, so the worktree stands out for cleanup.

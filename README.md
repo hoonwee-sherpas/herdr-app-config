@@ -14,7 +14,7 @@ Herdr reads `~/.config/herdr-app` live, so changes show up as soon as the files 
 
 **Sidebar (Spaces + agents).** One list instead of Herdr's separate Spaces and Agents lists.
 - Each space's agents sit under it, with their status and how long they've been in it.
-- Worktrees sit under their main checkout, with branch and ahead/behind.
+- Worktrees sit under their main checkout, with branch and ahead/behind. With several spaces on the main checkout, they go under the one named after the repo ("basecamp"). A space whose folder was deleted says "Folder gone", and the cleanup dialog suggests closing it.
 - Each worktree is a card holding its agents, with its Linear issue's state color down the left. Below, buttons show its issue in the Linear panel and its PR (with checks) in the GitHub panel; PRs are looked up per repo, not per worktree, every 3 minutes.
 - Sorted by activity by default: spaces with an agent working or waiting on you first, then by when anything last happened (an agent's turn, or you leaving the space), in bands of the last hour, today, this week and older. Spaces keep their order within a band, so the list doesn't reshuffle on every agent turn, and stale ones sink. The Recent / Manual switch in the header goes back to your own dragged order.
 - Spaces whose Linear issues share a top issue group under a header naming it. The header is colored, can be folded, and sums up its agents (working, waiting on you). Spaces nest by issue level on a rail in the family's color.
@@ -23,7 +23,7 @@ Herdr reads `~/.config/herdr-app` live, so changes show up as soon as the files 
 - A cleanup button in the header (with a count when worktrees look finished) opens a dialog of every worktree: first the ones that look finished, then the rest to pick by hand (not one with an agent working or waiting on you). They look finished when their issue is closed, or nothing happened in them for 5 days (no Linear issue) or a week (an open one). Worktrees still in use never look finished, even when Linear has closed their issue as stale: an agent working or waiting on you, or anything in the last 2 days. The dialog checks each with git (uncommitted changes, commits on no remote, submodule commits on no remote) and ticks only the closed, safe ones. Removing does what Herdr's own Remove worktree does: closes the space and its agents, then removes the worktree; the branch stays. It's quick: the picked worktrees go at once, each folder is moved aside (a rename), git forgets it (`git worktree prune`), and its files are deleted in the background. Where moving can't work (Windows), it uses `git worktree remove`.
 
 **Linear.**
-- A panel with your assigned issues, by project or by state. Sub-issues sit under their parent.
+- A panel with your assigned issues, by project or by state. Sub-issues sit under their parent. By project, the open projects you lead are listed too, even with no issues of yours, along with their issues others have (named, or "Unassigned").
 - An issue detail view, where you can change the status from the issue's icon.
 - Each issue links to its Herdr space, or offers to make a worktree for it.
 - ⌘I opens a popup that searches every Linear issue.
